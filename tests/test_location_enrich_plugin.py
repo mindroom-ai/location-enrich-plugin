@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from mindroom.hooks.decorators import get_hook_metadata
+from mindroom.tool_system.plugins import PluginGeneration, dispose_plugins
 
 
 def _load_hooks_module() -> ModuleType:
@@ -143,6 +144,38 @@ async def test_overlapping_callers_share_active_fetch(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
+async def test_retired_request_cannot_supply_a_late_fix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Host retirement cancels HTTP, but a live caller still gets its fallback."""
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def request(_key: str, _url: str) -> tuple[float, httpx.Response]:
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+        return time.monotonic(), httpx.Response(200, json={"lat": 0, "lon": 0, "timestamp": 1_800_000_000})
+
+    url = "http://dawarich.test"
+    stale = hooks.LocationFix(latitude=0, longitude=0, timestamp=1_700_000_000)
+    expired = time.monotonic() - hooks.LATEST_FIX_CACHE_TTL_SECONDS - 1
+    cache = {("test-key", url): hooks._LatestFixCacheEntry(expired, stale)}
+    before = cache.copy()
+    monkeypatch.setattr(hooks, "_LATEST_FIX_CACHE", cache)
+    monkeypatch.setattr(hooks, "_request_latest_point", request)
+
+    async with asyncio.TaskGroup() as callers:
+        caller = callers.create_task(hooks.fetch_latest_fix("test-key", dawarich_url=url))
+        await asyncio.wait_for(entered.wait(), timeout=1.2)
+        dispose_plugins(PluginGeneration(modules={hooks.__name__: hooks}))
+        await asyncio.sleep(0)  # Retirement must send cancellation before the fetch deadline.
+        assert cancelled.is_set()
+
+    assert caller.result() == stale
+    assert cache == before
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["cached", "empty", "cancelled"])
 async def test_hook_does_not_wait_for_http_teardown(
     monkeypatch: pytest.MonkeyPatch,
@@ -214,3 +247,8 @@ async def test_hook_does_not_wait_for_http_teardown(
         await asyncio.wait_for(closed.wait(), timeout=1.2)
 
     assert cache == before
+    if scenario == "cached":
+        await asyncio.sleep(0)  # Let the request's done callback remove its index entry.
+        refreshed = hooks.LocationFix(latitude=0, longitude=0, timestamp=1_800_000_000)
+        assert await hooks.fetch_latest_fix("test-key", dawarich_url=url) == refreshed
+        assert len(requests) == 2

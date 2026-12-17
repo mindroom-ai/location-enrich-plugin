@@ -40,20 +40,15 @@ class _LatestFixCacheEntry:
 
 
 @dataclass(slots=True)
-class _LatestFixRequest:
-    task: asyncio.Task[httpx.Response]
-    started_at_monotonic: float
-    waiters: int = 0
-
-
-@dataclass(slots=True)
 class _KnownPlacesCacheEntry:
     file_mtime: float
     places: list[KnownPlace]
 
 
 _LATEST_FIX_CACHE: dict[tuple[str, str], _LatestFixCacheEntry] = {}
-_LATEST_FIX_REQUESTS: dict[tuple[str, str], _LatestFixRequest] = {}
+# MindRoom cancels tasks held directly in module-level containers on plugin retirement.
+_LATEST_FIX_REQUESTS: dict[tuple[str, str], asyncio.Task[tuple[float, httpx.Response]]] = {}
+_LATEST_FIX_WAITERS: dict[tuple[str, str], int] = {}
 _KNOWN_PLACES_CACHE: dict[Path, _KnownPlacesCacheEntry] = {}
 
 
@@ -300,29 +295,31 @@ def build_location_enrichment(
     return [EnrichmentItem(key="location", text="\n".join(lines), persist=False, minimal_required=True)]
 
 
-async def _request_latest_point(api_key: str, url: str) -> httpx.Response:
+async def _request_latest_point(api_key: str, url: str) -> tuple[float, httpx.Response]:
+    started_at = time.monotonic()
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
         response = await client.get(url, params={"api_key": api_key, "per_page": 1})
         response.raise_for_status()
-        return response
+        return started_at, response
 
 
-def _finish_latest_fix_request(cache_key: tuple[str, str], task: asyncio.Task[httpx.Response]) -> None:
+def _finish_latest_fix_request(cache_key: tuple[str, str], task: asyncio.Task[tuple[float, httpx.Response]]) -> None:
     _LATEST_FIX_REQUESTS.pop(cache_key, None)
     if not task.cancelled():
         task.exception()
 
 
-def _release_latest_fix_request(cache_key: tuple[str, str], request: _LatestFixRequest) -> None:
-    request.waiters -= 1
-    if request.waiters:
+def _release_latest_fix_request(cache_key: tuple[str, str], task: asyncio.Task[tuple[float, httpx.Response]]) -> None:
+    _LATEST_FIX_WAITERS[cache_key] -= 1
+    if _LATEST_FIX_WAITERS[cache_key]:
         return
-    task = request.task
+    del _LATEST_FIX_WAITERS[cache_key]
     if task.done():
         _finish_latest_fix_request(cache_key, task)
     else:
         task.add_done_callback(partial(_finish_latest_fix_request, cache_key))
-        task.cancel()
+        if not task.cancelling():
+            task.cancel()
 
 
 async def fetch_latest_fix(api_key: str, *, dawarich_url: str = DEFAULT_DAWARICH_URL) -> LocationFix | None:
@@ -334,24 +331,23 @@ async def fetch_latest_fix(api_key: str, *, dawarich_url: str = DEFAULT_DAWARICH
         return cached.fix
 
     try:
-        request = _LATEST_FIX_REQUESTS.get(cache_key)
-        if request is None:
+        task = _LATEST_FIX_REQUESTS.get(cache_key)
+        if task is None:
             task = asyncio.create_task(_request_latest_point(api_key, f"{cache_key[1]}/api/v1/points"))
-            request = _LatestFixRequest(task, now)
-            _LATEST_FIX_REQUESTS[cache_key] = request
-        elif not request.waiters:
-            # The last waiter cancelled the request; don't join or replace it while cleanup drains.
+            _LATEST_FIX_REQUESTS[cache_key] = task
+        elif task.cancelling() or cache_key not in _LATEST_FIX_WAITERS:
             raise TimeoutError
 
-        request.waiters += 1
+        _LATEST_FIX_WAITERS[cache_key] = _LATEST_FIX_WAITERS.get(cache_key, 0) + 1
         try:
             # A nested timeout would still wait for HTTP cleanup in the hook's 1.2 s budget.
-            done, _ = await asyncio.wait({request.task}, timeout=FETCH_DEADLINE_SECONDS)
-            if not done:
+            done, _ = await asyncio.wait({task}, timeout=FETCH_DEADLINE_SECONDS)
+            # Retirement cancels HTTP, not the caller; discard even a response returned after that cancellation.
+            if not done or task.cancelling() or task.cancelled():
                 raise TimeoutError
-            response = request.task.result()
+            started_at, response = task.result()
         finally:
-            _release_latest_fix_request(cache_key, request)
+            _release_latest_fix_request(cache_key, task)
     except (httpx.HTTPError, TimeoutError, ValueError):
         if cached is not None and cached.fix is not None:
             return cached.fix
@@ -361,7 +357,7 @@ async def fetch_latest_fix(api_key: str, *, dawarich_url: str = DEFAULT_DAWARICH
         fix = DawarichLatestResponse.model_validate(response.json()).latest_fix
     except ValidationError:
         fix = None
-    _LATEST_FIX_CACHE[cache_key] = _LatestFixCacheEntry(fetched_at_monotonic=request.started_at_monotonic, fix=fix)
+    _LATEST_FIX_CACHE[cache_key] = _LatestFixCacheEntry(fetched_at_monotonic=started_at, fix=fix)
     return fix
 
 
