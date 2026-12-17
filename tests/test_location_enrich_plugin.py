@@ -7,11 +7,13 @@ import asyncio
 import sys
 import time
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from importlib import util
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType, SimpleNamespace, TracebackType
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from mindroom.hooks.decorators import get_hook_metadata
@@ -96,53 +98,75 @@ async def test_hook_without_api_key_performs_no_io(monkeypatch: pytest.MonkeyPat
     assert await hooks.location_enrich(ctx) == []
 
 
-class _SlowAsyncClient:
-    def __init__(self, **_kwargs: object) -> None:
-        pass
-
-    async def __aenter__(self) -> _SlowAsyncClient:
-        return self
-
-    async def __aexit__(self, *_args: object) -> None:
-        return None
-
-    async def get(self, *_args: object, **_kwargs: object) -> object:
-        await asyncio.sleep(1.0)
-        raise AssertionError("Slow request should have timed out")
-
-
 @pytest.mark.asyncio
-async def test_fetch_deadline_returns_stale_cached_fix(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exceeding the fetch deadline should fall back to an expired cached fix."""
-    stale_fix = hooks.LocationFix(latitude=37.7749, longitude=-122.4194, timestamp=1_700_000_000)
-    cache_key = ("test-key", "http://dawarich.test")
-    monkeypatch.setattr(
-        hooks,
-        "_LATEST_FIX_CACHE",
-        {
-            cache_key: hooks._LatestFixCacheEntry(
-                fetched_at_monotonic=time.monotonic() - hooks.LATEST_FIX_CACHE_TTL_SECONDS - 1.0,
-                fix=stale_fix,
-            )
-        },
-    )
-    monkeypatch.setattr(hooks, "FETCH_DEADLINE_SECONDS", 0.02)
-    monkeypatch.setattr(hooks.httpx, "AsyncClient", _SlowAsyncClient)
+@pytest.mark.parametrize("scenario", ["cached", "empty", "cancelled"])
+async def test_hook_does_not_wait_for_http_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    """A late successful response must neither hold the hook open nor fill the cache."""
+    entered, cancelling, release, closed = (asyncio.Event() for _ in range(4))
+    requests: list[httpx.Request] = []
 
-    result = await hooks.fetch_latest_fix("test-key", dawarich_url="http://dawarich.test")
+    def point(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"lat": 0, "lon": 0, "timestamp": 1_800_000_000})
 
-    assert result == stale_fix
+    class SlowExitClient(httpx.AsyncClient):
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None = None,
+            exc_value: BaseException | None = None,
+            traceback: TracebackType | None = None,
+        ) -> None:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+            finally:
+                await super().__aexit__(exc_type, exc_value, traceback)
+                closed.set()
 
-
-@pytest.mark.asyncio
-async def test_hook_returns_empty_when_fetch_misses_deadline_without_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without a cached fix, exceeding the fetch deadline should log a warning and return []."""
-    monkeypatch.setattr(hooks, "_LATEST_FIX_CACHE", {})
+    url = "http://dawarich.test"
+    stale_fix = hooks.LocationFix(latitude=0, longitude=0, timestamp=1_700_000_000)
+    expired = time.monotonic() - hooks.LATEST_FIX_CACHE_TTL_SECONDS - 1
+    cache = {} if scenario == "empty" else {("test-key", url): hooks._LatestFixCacheEntry(expired, stale_fix)}
+    before = cache.copy()
+    monkeypatch.setattr(hooks, "_LATEST_FIX_CACHE", cache)
+    monkeypatch.setattr(hooks, "DEFAULT_PLACES_PATH", tmp_path / "missing.yaml")
+    monkeypatch.setattr(hooks.httpx, "AsyncClient", partial(SlowExitClient, transport=httpx.MockTransport(point)))
     monkeypatch.setenv("DAWARICH_API_KEY", "test-key")
-    monkeypatch.setattr(hooks, "FETCH_DEADLINE_SECONDS", 0.02)
-    monkeypatch.setattr(hooks.httpx, "AsyncClient", _SlowAsyncClient)
-    logger = MagicMock()
-    ctx = SimpleNamespace(settings={}, correlation_id="corr-1", logger=logger)
+    ctx = SimpleNamespace(settings={"dawarich_url": url}, correlation_id="corr-1", logger=MagicMock())
 
-    assert await hooks.location_enrich(ctx) == []
-    logger.warning.assert_called_once()
+    async def invoke() -> list[hooks.EnrichmentItem]:
+        async with asyncio.timeout(1.2):
+            return await hooks.location_enrich(ctx)
+
+    caller = asyncio.create_task(invoke())
+    try:
+        if scenario == "cancelled":
+            await asyncio.wait_for(entered.wait(), timeout=1.2)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        elif scenario == "cached":
+            [item] = await caller
+            assert "status: stale" in item.text
+            assert item.persist is False
+        else:
+            assert await caller == []
+            ctx.logger.warning.assert_called_once()
+
+        await asyncio.wait_for(cancelling.wait(), timeout=1.2)
+        assert not closed.is_set()
+        if scenario == "cached":
+            assert await hooks.fetch_latest_fix("test-key", dawarich_url=url + "/") == stale_fix
+        assert len(requests) == 1
+    finally:
+        release.set()
+        await asyncio.wait_for(closed.wait(), timeout=1.2)
+
+    assert cache == before

@@ -6,9 +6,10 @@ import asyncio
 import math
 import os
 import time
-from datetime import UTC, datetime
-from pathlib import Path
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -45,6 +46,7 @@ class _KnownPlacesCacheEntry:
 
 
 _LATEST_FIX_CACHE: dict[tuple[str, str], _LatestFixCacheEntry] = {}
+_LATEST_FIX_REQUESTS: dict[tuple[str, str], asyncio.Task[httpx.Response]] = {}
 _KNOWN_PLACES_CACHE: dict[Path, _KnownPlacesCacheEntry] = {}
 
 
@@ -291,6 +293,19 @@ def build_location_enrichment(
     return [EnrichmentItem(key="location", text="\n".join(lines), persist=False, minimal_required=True)]
 
 
+async def _request_latest_point(api_key: str, url: str) -> httpx.Response:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
+        response = await client.get(url, params={"api_key": api_key, "per_page": 1})
+        response.raise_for_status()
+        return response
+
+
+def _finish_latest_fix_request(cache_key: tuple[str, str], task: asyncio.Task[httpx.Response]) -> None:
+    _LATEST_FIX_REQUESTS.pop(cache_key, None)
+    if not task.cancelled():
+        task.exception()
+
+
 async def fetch_latest_fix(api_key: str, *, dawarich_url: str = DEFAULT_DAWARICH_URL) -> LocationFix | None:
     """Fetch and parse the newest Dawarich point."""
     cache_key = (api_key, dawarich_url.rstrip("/"))
@@ -299,11 +314,22 @@ async def fetch_latest_fix(api_key: str, *, dawarich_url: str = DEFAULT_DAWARICH
     if cached is not None and (now - cached.fetched_at_monotonic) < LATEST_FIX_CACHE_TTL_SECONDS:
         return cached.fix
 
-    url = f"{dawarich_url.rstrip('/')}/api/v1/points"
     try:
-        async with asyncio.timeout(FETCH_DEADLINE_SECONDS), httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
-            response = await client.get(url, params={"api_key": api_key, "per_page": 1})
-            response.raise_for_status()
+        # Keep at most one request per cache key, including while cancellation drains.
+        if cache_key in _LATEST_FIX_REQUESTS:
+            raise TimeoutError
+        request = asyncio.create_task(_request_latest_point(api_key, f"{cache_key[1]}/api/v1/points"))
+        _LATEST_FIX_REQUESTS[cache_key] = request
+        request.add_done_callback(partial(_finish_latest_fix_request, cache_key))
+        try:
+            # A nested timeout would still wait for HTTP cleanup in the hook's 1.2 s budget.
+            done, _ = await asyncio.wait({request}, timeout=FETCH_DEADLINE_SECONDS)
+            if not done:
+                raise TimeoutError
+            response = request.result()
+        finally:
+            if not request.done():
+                request.cancel()
     except (httpx.HTTPError, TimeoutError, ValueError):
         if cached is not None and cached.fix is not None:
             return cached.fix
