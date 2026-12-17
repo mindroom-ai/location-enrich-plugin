@@ -99,6 +99,50 @@ async def test_hook_without_api_key_performs_no_io(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["cold", "expired", "cancel-first"])
+async def test_overlapping_callers_share_active_fetch(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    """Callers can share a healthy refresh without sharing cancellation."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests = 0
+    timestamp = int(time.time())
+
+    async def point(_request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json={"lat": 0, "lon": 0, "timestamp": timestamp})
+
+    url = "http://dawarich.test"
+    cache = {}
+    if scenario == "expired":
+        stale = hooks.LocationFix(latitude=0, longitude=0, timestamp=timestamp - 3600)
+        expired = time.monotonic() - hooks.LATEST_FIX_CACHE_TTL_SECONDS - 1
+        cache[("test-key", url)] = hooks._LatestFixCacheEntry(expired, stale)
+    monkeypatch.setattr(hooks, "_LATEST_FIX_CACHE", cache)
+    monkeypatch.setattr(hooks.httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(point)))
+
+    async with asyncio.TaskGroup() as callers:
+        first = callers.create_task(hooks.fetch_latest_fix("test-key", dawarich_url=url))
+        await asyncio.wait_for(entered.wait(), timeout=1.2)
+        second = callers.create_task(hooks.fetch_latest_fix("test-key", dawarich_url=url + "/"))
+        await asyncio.sleep(0)  # Let the second caller reach the event-gated fetch before releasing it.
+        if scenario == "cancel-first":
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        release.set()
+
+    fix = second.result()
+    assert fix is not None
+    assert fix.timestamp == timestamp
+    if scenario != "cancel-first":
+        assert first.result() == fix
+    assert await hooks.fetch_latest_fix("test-key", dawarich_url=url) == fix
+    assert requests == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["cached", "empty", "cancelled"])
 async def test_hook_does_not_wait_for_http_teardown(
     monkeypatch: pytest.MonkeyPatch,
