@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.plugin_api import EVENT_MESSAGE_ENRICH, EnrichmentItem
@@ -93,6 +94,23 @@ def test_stale_fix_is_labeled_without_movement_advice() -> None:
     assert "suggestion:" not in item.text
 
 
+@pytest.mark.parametrize(
+    ("first_latitude", "expected"),
+    [pytest.param(0.000012, "Second", id="same-rounded-meter"), pytest.param(0.000008, "First", id="true-tie")],
+)
+def test_nearby_place_orders_by_unrounded_distance(first_latitude: float, expected: str) -> None:
+    """Prefer the closer place even at equal display distance, but keep the first on a true tie."""
+    places = [
+        hooks.KnownPlace(name="First", latitude=first_latitude, longitude=0),
+        hooks.KnownPlace(name="Second", latitude=-0.000008, longitude=0),
+    ]
+
+    match = hooks.find_nearby_place(0, 0, places)
+
+    assert match is not None
+    assert (match.place.name, match.distance_m) == (expected, 1)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("point_fields", "status", "expected"),
@@ -128,6 +146,9 @@ async def test_dispatch_location_enrichment(
             self.end_headers()
             self.wfile.write(payload.encode())
 
+        def log_message(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
     fixture_key = f"fixture-{tmp_path.name}"
     monkeypatch.setenv("DAWARICH_API_KEY", fixture_key)
     monkeypatch.setenv("no_proxy", "127.0.0.1")
@@ -136,7 +157,7 @@ async def test_dispatch_location_enrichment(
     )
     sender = "@tester:example.org"
     room = "!test:example.org"
-    with ThreadingHTTPServer(("127.0.0.1", 0), PointsHandler) as server:
+    with capture_logs() as logs, ThreadingHTTPServer(("127.0.0.1", 0), PointsHandler) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
@@ -166,6 +187,12 @@ async def test_dispatch_location_enrichment(
     url = urlsplit(request)
     assert url.path == "/api/v1/points"
     assert parse_qs(url.query) == {"api_key": [fixture_key], "per_page": ["1"]}
+    if status == 503:
+        [warning] = [entry for entry in logs if entry["event"] == "Failed to fetch Dawarich location"]
+        assert warning.get("error_type") == "HTTPStatusError"
+        assert warning["log_level"] == "warning"
+        assert warning["correlation_id"] == "$message1"
+        assert fixture_key not in str(warning) and "http://" not in str(warning)
     if expected is None:
         assert results == [[]]
         return
@@ -247,4 +274,6 @@ async def test_hook_returns_empty_when_fetch_misses_deadline_without_cache(monke
     ctx = SimpleNamespace(settings={}, correlation_id="corr-1", logger=logger)
 
     assert await hooks.location_enrich(ctx) == []
-    logger.warning.assert_called_once()
+    logger.warning.assert_called_once_with(
+        "Failed to fetch Dawarich location", error_type="TimeoutError", correlation_id="corr-1"
+    )

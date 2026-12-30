@@ -214,15 +214,16 @@ def find_nearby_place(
     threshold_m: float = NEARBY_THRESHOLD_M,
 ) -> NearbyPlace | None:
     """Return the nearest known place within the configured threshold."""
-    best_match: NearbyPlace | None = None
+    best_place: KnownPlace | None = None
+    best_distance_m = math.inf
     for place in places:
         distance_m = haversine_distance_m(latitude, longitude, place.latitude, place.longitude)
         if distance_m > threshold_m:
             continue
-        rounded_distance = round(distance_m)
-        if best_match is None or rounded_distance < best_match.distance_m:
-            best_match = NearbyPlace(place=place, distance_m=rounded_distance)
-    return best_match
+        if distance_m < best_distance_m:
+            best_place, best_distance_m = place, distance_m
+    # Round only the display distance; exact ties keep the first place.
+    return NearbyPlace(place=best_place, distance_m=round(best_distance_m)) if best_place is not None else None
 
 
 def _home_place(places: list[KnownPlace]) -> KnownPlace | None:
@@ -337,9 +338,10 @@ async def location_enrich(ctx: MessageEnrichContext) -> list[EnrichmentItem]:
     try:
         fix = await fetch_latest_fix(api_key, dawarich_url=dawarich_url)
     except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+        # Exception messages may include the request URL and API key.
         ctx.logger.warning(
             "Failed to fetch Dawarich location",
-            error=str(exc) or type(exc).__name__,
+            error_type=type(exc).__name__,
             correlation_id=ctx.correlation_id,
         )
         return []
