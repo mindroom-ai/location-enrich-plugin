@@ -70,8 +70,8 @@ class LocationFix(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    latitude: float = Field(validation_alias=AliasChoices("latitude", "lat"))
-    longitude: float = Field(validation_alias=AliasChoices("longitude", "lon"))
+    latitude: float = Field(ge=-90, le=90, validation_alias=AliasChoices("latitude", "lat"))
+    longitude: float = Field(ge=-180, le=180, validation_alias=AliasChoices("longitude", "lon"))
     # Explicit null means unknown; an omitted speed keeps the zero default.
     velocity_mps: float | None = Field(default=0.0, validation_alias=AliasChoices("velocity", "speed"))
     altitude_m: float | None = Field(default=None, validation_alias="altitude")

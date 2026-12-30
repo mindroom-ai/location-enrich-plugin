@@ -98,10 +98,14 @@ def test_stale_fix_is_labeled_without_movement_advice() -> None:
     ("point_fields", "status", "expected"),
     [
         pytest.param({"velocity": None}, 200, ("unknown", "unknown"), id="null-speed"),
-        pytest.param({"speed": "20.0"}, 200, ("20.0", "driving"), id="numeric-string"),
+        pytest.param(
+            {"latitude": "0.125", "longitude": "-0.25", "speed": "20.0"}, 200, ("20.0", "driving"), id="numeric-string"
+        ),
         pytest.param({"velocity": 0}, 200, ("0.0", "stationary"), id="zero-speed"),
         pytest.param({}, 200, ("0.0", "stationary"), id="omitted-speed"),
         pytest.param({"velocity": None, "latitude": "invalid"}, 200, None, id="invalid-coordinate"),
+        pytest.param({"velocity": None, "latitude": 91.0}, 200, None, id="latitude-out-of-range"),
+        pytest.param({"velocity": None, "longitude": -181.0}, 200, None, id="longitude-out-of-range"),
         pytest.param({}, 503, None, id="service-error"),
     ],
 )
