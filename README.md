@@ -100,7 +100,9 @@ locations:
 2. Otherwise, it fetches `GET <dawarich_url>/api/v1/points?per_page=1` with `api_key` under a `0.9 s` deadline (`1.0 s` HTTP timeout, `1200 ms` hook timeout).
 3. The latest fix is cached per `(api_key, dawarich_url)` for `15 s`. On transient network errors or timeouts, the hook reuses the last cached fix if one exists; otherwise it logs a warning and returns no enrichment.
 4. Distances are computed with the haversine formula: the closest known place within `500 m` sets `nearby_place` (otherwise `unknown`), and being within `200 m` of `Home` sets `at_home: true`.
-5. For fixes up to `30` minutes old (`location_age_seconds <= 1800`), movement is classified from `velocity_mps`:
+5. For fixes up to `30` minutes old (`location_age_seconds <= 1800`), a `null` speed keeps the location but reports `velocity_mps: unknown` and `movement_state: unknown`, with no movement-based suggestion.
+   An omitted speed still defaults to `0.0 m/s`, so it is treated as stationary, just like a reported zero.
+   Numeric speeds are classified as follows:
    - `< 0.5 m/s`: `stationary`
    - `< 2.0 m/s`: `walking` (adds concise-reply suggestion)
    - `< 5.0 m/s`: `jogging` (adds concise-reply suggestion)

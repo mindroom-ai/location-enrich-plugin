@@ -4,17 +4,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import time
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import util
 from pathlib import Path
+from threading import Thread
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from mindroom.hooks.decorators import get_hook_metadata
+from mindroom.plugin_api import EVENT_MESSAGE_ENRICH, EnrichmentItem
+from mindroom.plugin_testing import load_plugin
 
 
 def _load_hooks_module() -> ModuleType:
@@ -85,6 +91,98 @@ def test_stale_fix_is_labeled_without_movement_advice() -> None:
     assert "may be outdated" in item.text
     assert "movement_state" not in item.text
     assert "suggestion:" not in item.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("point_fields", "status", "expected"),
+    [
+        pytest.param({"velocity": None}, 200, ("unknown", "unknown"), id="null-speed"),
+        pytest.param({"speed": "20.0"}, 200, ("20.0", "driving"), id="numeric-string"),
+        pytest.param({"velocity": 0}, 200, ("0.0", "stationary"), id="zero-speed"),
+        pytest.param({}, 200, ("0.0", "stationary"), id="omitted-speed"),
+        pytest.param({"velocity": None, "latitude": "invalid"}, 200, None, id="invalid-coordinate"),
+        pytest.param({}, 503, None, id="service-error"),
+    ],
+)
+async def test_dispatch_location_enrichment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    point_fields: dict[str, object],
+    status: int,
+    expected: tuple[str, str] | None,
+) -> None:
+    """Dispatch the installed plugin against Dawarich responses served over loopback."""
+    payload = json.dumps([{"latitude": 0.125, "longitude": -0.25, "timestamp": int(time.time()), **point_fields}])
+    requests: list[str] = []
+
+    class PointsHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - HTTP method handler name
+            requests.append(self.path)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(payload.encode())
+
+    fixture_key = f"fixture-{tmp_path.name}"
+    monkeypatch.setenv("DAWARICH_API_KEY", fixture_key)
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    (tmp_path / "places.yaml").write_text(
+        "- {name: Fixture Place, latitude: 0.125, longitude: -0.25}\n", encoding="utf-8"
+    )
+    sender = "@tester:example.org"
+    room = "!test:example.org"
+    with ThreadingHTTPServer(("127.0.0.1", 0), PointsHandler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            with load_plugin(
+                Path(__file__).resolve().parents[1],
+                tmp_path,
+                config={"agents": {"helper": {"display_name": "Helper", "access": {"users": [sender]}}}},
+                settings={"dawarich_url": f"http://127.0.0.1:{server.server_port}", "places_path": "places.yaml"},
+            ) as plugin:
+                plugin.add_room(room, members={sender: "Tester"})
+                results = [
+                    await plugin.fire(
+                        EVENT_MESSAGE_ENRICH,
+                        agent="helper",
+                        sender=sender,
+                        room=room,
+                        target_entity_name="helper",
+                        target_member_names=None,
+                    )
+                    for _ in range(1 if expected is None else 2)
+                ]
+        finally:
+            server.shutdown()
+            thread.join()
+
+    [request] = requests
+    url = urlsplit(request)
+    assert url.path == "/api/v1/points"
+    assert parse_qs(url.query) == {"api_key": [fixture_key], "per_page": ["1"]}
+    if expected is None:
+        assert results == [[]]
+        return
+
+    velocity, movement = expected
+    for result in results:
+        assert isinstance(result, list)
+        [item] = result
+        assert isinstance(item, EnrichmentItem)
+        assert item.key == "location"
+        assert item.persist is False
+        assert item.minimal_required is True
+        assert {
+            "status: fresh",
+            "latitude: 0.1250",
+            "longitude: -0.2500",
+            "nearby_place: Fixture Place",
+            f"velocity_mps: {velocity}",
+            f"movement_state: {movement}",
+        } <= set(item.text.splitlines())
+        assert ("suggestion:" in item.text) == (movement == "driving")
 
 
 @pytest.mark.asyncio
