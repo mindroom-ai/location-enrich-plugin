@@ -6,9 +6,9 @@ import asyncio
 import math
 import os
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -70,9 +70,10 @@ class LocationFix(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    latitude: float = Field(validation_alias=AliasChoices("latitude", "lat"))
-    longitude: float = Field(validation_alias=AliasChoices("longitude", "lon"))
-    velocity_mps: float = Field(default=0.0, validation_alias=AliasChoices("velocity", "speed"))
+    latitude: float = Field(ge=-90, le=90, validation_alias=AliasChoices("latitude", "lat"))
+    longitude: float = Field(ge=-180, le=180, validation_alias=AliasChoices("longitude", "lon"))
+    # Explicit null means unknown; an omitted speed keeps the zero default.
+    velocity_mps: float | None = Field(default=0.0, validation_alias=AliasChoices("velocity", "speed"))
     altitude_m: float | None = Field(default=None, validation_alias="altitude")
     timestamp: int
 
@@ -213,15 +214,16 @@ def find_nearby_place(
     threshold_m: float = NEARBY_THRESHOLD_M,
 ) -> NearbyPlace | None:
     """Return the nearest known place within the configured threshold."""
-    best_match: NearbyPlace | None = None
+    best_place: KnownPlace | None = None
+    best_distance_m = math.inf
     for place in places:
         distance_m = haversine_distance_m(latitude, longitude, place.latitude, place.longitude)
         if distance_m > threshold_m:
             continue
-        rounded_distance = round(distance_m)
-        if best_match is None or rounded_distance < best_match.distance_m:
-            best_match = NearbyPlace(place=place, distance_m=rounded_distance)
-    return best_match
+        if distance_m < best_distance_m:
+            best_place, best_distance_m = place, distance_m
+    # Round only the display distance; exact ties keep the first place.
+    return NearbyPlace(place=best_place, distance_m=round(best_distance_m)) if best_place is not None else None
 
 
 def _home_place(places: list[KnownPlace]) -> KnownPlace | None:
@@ -248,7 +250,9 @@ def build_location_enrichment(
     nearby = find_nearby_place(fix.latitude, fix.longitude, places)
     home = _home_place(places)
     home_distance_m = (
-        round(haversine_distance_m(fix.latitude, fix.longitude, home.latitude, home.longitude)) if home is not None else None
+        round(haversine_distance_m(fix.latitude, fix.longitude, home.latitude, home.longitude))
+        if home is not None
+        else None
     )
     at_home = home_distance_m is not None and home_distance_m <= AT_HOME_THRESHOLD_M
 
@@ -265,7 +269,12 @@ def build_location_enrichment(
         if home_distance_m is not None:
             lines.append(f"distance_from_home_m: {home_distance_m}")
     else:
-        movement_state = classify_movement(fix.velocity_mps)
+        velocity_mps = fix.velocity_mps
+        if velocity_mps is None:
+            velocity_text = movement_state = "unknown"
+        else:
+            velocity_text = f"{velocity_mps:.1f}"
+            movement_state = classify_movement(velocity_mps)
         suggestion: str | None = None
         if movement_state in {"driving", "highway"}:
             suggestion = "User appears to be driving - prefer voice replies and keep text short"
@@ -276,7 +285,7 @@ def build_location_enrichment(
             "status: fresh",
             f"latitude: {fix.latitude:.4f}",
             f"longitude: {fix.longitude:.4f}",
-            f"velocity_mps: {fix.velocity_mps:.1f}",
+            f"velocity_mps: {velocity_text}",
             f"movement_state: {movement_state}",
             f"nearby_place: {nearby.place.name if nearby is not None else 'unknown'}",
             f"at_home: {str(at_home).lower()}",
@@ -329,9 +338,10 @@ async def location_enrich(ctx: MessageEnrichContext) -> list[EnrichmentItem]:
     try:
         fix = await fetch_latest_fix(api_key, dawarich_url=dawarich_url)
     except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+        # Exception messages may include the request URL and API key.
         ctx.logger.warning(
             "Failed to fetch Dawarich location",
-            error=str(exc) or type(exc).__name__,
+            error_type=type(exc).__name__,
             correlation_id=ctx.correlation_id,
         )
         return []
